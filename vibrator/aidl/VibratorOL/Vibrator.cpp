@@ -35,12 +35,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <bits/epoll_event.h>
 #include <sys/ioctl.h>
-#include <sys/epoll.h>
-#include <sys/poll.h>
 #include <thread>
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <vector>
 
 #include "Vibrator.h"
 #ifdef USE_EFFECT_STREAM
@@ -71,7 +73,6 @@ namespace vibrator {
 #define INVALID_VALUE           -1
 #define CUSTOM_DATA_LEN         3
 #define NAME_BUF_SIZE           32
-#define PRIMITIVE_ID_MASK       0x8000
 #define MAX_PATTERN_ID          32767
 
 #define test_bit(bit, array)    ((array)[(bit)/8] & (1<<((bit)%8)))
@@ -82,9 +83,16 @@ static const char HAPTICS_SYSFS[] = "/sys/class/qcom-haptics";
 static constexpr int32_t ComposeDelayMaxMs = 1000;
 static constexpr int32_t ComposeSizeMax = 256;
 
-enum composeEvent {
-    STOP_COMPOSE = 0,
-};
+static constexpr double kPwleCarrierHz = 130.0052;
+static constexpr uint32_t kPwleSampleRateHz = 16000;
+static constexpr int32_t kPwlePrimitiveDurationMaxMs = 16383;
+static constexpr int32_t kPwleCompositionSizeMax = 127;
+/*
+ * The kernel stores the calculated FIFO play time in u32 microseconds.
+ * For F_16KHZ it calculates 1000 * samples / 16, so keep the multiplication
+ * below UINT32_MAX to avoid an early or wrapped stop on long compositions.
+ */
+static constexpr size_t kPwleMaxSamples = UINT32_MAX / 1000U;
 
 InputFFDevice::InputFFDevice()
 {
@@ -286,24 +294,8 @@ errout:
 }
 
 int InputFFDevice::on(int32_t timeoutMs) {
-    /*
-     * Sustained vibration ("vibrate for N ms"), used by apps such as Douyin and
-     * WeChat and by charging/notification feedback.
-     *
-     * Goes through the FF_CONSTANT branch of play(): a constant drive level held
-     * for replay.length, which the driver schedules via stop_work. This matches
-     * the upstream QTI HAL exactly and has no length ceiling - the FIFO sample
-     * budget only applies to FF_PERIODIC (FF_CUSTOM) waveforms.
-     *
-     * Do not substitute a bin here: a bin is a fixed-length waveform and would
-     * have to be looped to cover an arbitrary timeout, producing an audible
-     * periodic ripple instead of a steady buzz.
-     */
-    return play(INVALID_VALUE, timeoutMs, NULL);
-}
-
-int InputFFDevice::off() {
-    return play(INVALID_VALUE, 0, NULL);
+    // The driver stops FF_CONSTANT at replay.length. Keep the ID valid for off().
+    return play(INVALID_VALUE, timeoutMs, nullptr);
 }
 
 int InputFFDevice::setAmplitude(uint8_t amplitude) {
@@ -353,28 +345,22 @@ int InputFFDevice::playEffect(int effectId, EffectStrength es, long *playLengthM
     return play(effectId, INVALID_VALUE, playLengthMs);
 }
 
-int InputFFDevice::playPrimitive(int primitiveId, float amplitude, long *playLengthMs) {
-    int8_t tmp;
-    int ret = 0;
+int InputFFDevice::stop() {
+    std::lock_guard lock(mtx);
+    if (mCurrAppId == INVALID_VALUE)
+        return 0;
 
-    if (primitiveId > MAX_PATTERN_ID) {
-        ALOGE("primitive id %d exceeds %d", primitiveId, MAX_PATTERN_ID);
+    if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) == -1) {
+        ALOGE("ioctl EVIOCRMFF failed, errno = %d", errno);
         return -1;
     }
 
-    primitiveId |= PRIMITIVE_ID_MASK;
-    tmp = (uint8_t)(amplitude * 0xff);
-    mCurrMagnitude = tmp * (STRONG_MAGNITUDE - LIGHT_MAGNITUDE) / 255;
-    mCurrMagnitude += LIGHT_MAGNITUDE;
-
-    ret = play(primitiveId, INVALID_VALUE, playLengthMs);
-    if (ret != 0)
-        ALOGE("Failed to play primitive %d", primitiveId);
-
-    return ret;
+    mCurrAppId = INVALID_VALUE;
+    return 0;
 }
 
-int InputFFDevice::playPwle(uint8_t *samples, size_t numSamples, uint32_t playRateHz, long *playLengthMs) {
+int InputFFDevice::playFifo(const int8_t* samples, size_t numSamples, uint32_t playRateHz,
+                            long* playLengthMs) {
     struct ff_effect effect;
     struct input_event play;
     int ret;
@@ -383,62 +369,60 @@ int InputFFDevice::playPwle(uint8_t *samples, size_t numSamples, uint32_t playRa
         uint32_t idx;
         uint32_t length;
         uint32_t play_rate_hz;
-        uint8_t *data;
+        const uint8_t *data;
     } fifo = {
         .idx = 0,
         .length = (uint32_t)numSamples,
         .play_rate_hz = playRateHz,
-        .data = samples,
+        .data = (const uint8_t *)samples,
     };
 
-    mtx.lock();
-    if (!isPresent()) {
-        mtx.unlock();
-        return 0;
-    }
+    if (playLengthMs)
+        *playLengthMs = 0;
+
+    std::lock_guard lock(mtx);
+    if (!isPresent())
+        return -ENODEV;
 
     if (mCurrAppId != INVALID_VALUE) {
-        ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId));
-        if (ret == -1)
-            ALOGE("ioctl EVIOCRMFF failed, errno = %d", -errno);
+        if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) == -1) {
+            ALOGE("playFifo: EVIOCRMFF failed, errno = %d", errno);
+            return -1;
+        }
         mCurrAppId = INVALID_VALUE;
     }
 
     memset(&effect, 0, sizeof(effect));
     effect.type = FF_PERIODIC;
     effect.u.periodic.waveform = FF_CUSTOM;
-    effect.u.periodic.magnitude = mCurrMagnitude;
+    effect.u.periodic.magnitude = STRONG_MAGNITUDE;
     effect.u.periodic.custom_data = (int16_t *)&fifo;
     effect.u.periodic.custom_len = sizeof(fifo);
-    effect.id = mCurrAppId;
-    effect.replay.delay = 0;
+    effect.id = INVALID_VALUE;
 
     ret = TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCSFF, &effect));
     if (ret == -1) {
-        ALOGE("playPwle: EVIOCSFF failed, errno = %d", -errno);
-        mCurrAppId = INVALID_VALUE;
-        mtx.unlock();
+        ALOGE("playFifo: EVIOCSFF failed, errno = %d", errno);
         return ret;
     }
 
     mCurrAppId = effect.id;
-    if (playLengthMs)
-        *playLengthMs = numSamples * 1000 / playRateHz;
-
+    play = {};
     play.value = 1;
     play.type = EV_FF;
     play.code = mCurrAppId;
-    play.time.tv_sec = 0;
-    play.time.tv_usec = 0;
     ret = TEMP_FAILURE_RETRY(write(mVibraFd, &play, sizeof(play)));
-    if (ret == -1) {
-        ALOGE("playPwle: write failed, errno = %d", -errno);
-        ioctl(mVibraFd, EVIOCRMFF, mCurrAppId);
-        mCurrAppId = INVALID_VALUE;
+    if (ret != static_cast<int>(sizeof(play))) {
+        const int error = ret < 0 ? errno : EIO;
+        ALOGE("playFifo: write failed, errno = %d", error);
+        if (TEMP_FAILURE_RETRY(ioctl(mVibraFd, EVIOCRMFF, mCurrAppId)) != -1)
+            mCurrAppId = INVALID_VALUE;
+        return -error;
     }
 
-    mtx.unlock();
-    return ret;
+    if (playLengthMs)
+        *playLengthMs = (numSamples * 1000L + playRateHz - 1) / playRateHz;
+    return 0;
 }
 
 LedVibratorDevice::LedVibratorDevice() {
@@ -571,56 +555,11 @@ static bool is_VI_sense_supported() {
 static constexpr uint32_t LRA_PERIOD_US = 7692;
 
 VibratorOL::VibratorOL() {
-    struct epoll_event ev;
-
     mSupportVISense = is_VI_sense_supported();
-
-    epollfd = INVALID_VALUE;
-    pipefd[0] = INVALID_VALUE;
-    pipefd[1] = INVALID_VALUE;
-    inComposition = false;
-
-    if (!ff.mSupportEffects)
-        return;
-
-    if (pipe(pipefd)) {
-        ALOGE("Failed to get pipefd error=%d", errno);
-        return;
-    }
-
-    epollfd = epoll_create1(0);
-    if (epollfd < 0) {
-        ALOGE("Failed to create epoll fd error=%d", errno);
-        goto pipefd_close;
-    }
-
-    ev.events = EPOLLIN;
-    ev.data.fd = pipefd[0];
-
-    if (epoll_ctl(epollfd, EPOLL_CTL_ADD, pipefd[0], &ev) == -1) {
-        ALOGE("Failed to add pipefd to epoll ctl error=%d", errno);
-        goto epollfd_close;
-    }
-
-    return;
-
-epollfd_close:
-    close(epollfd);
-    epollfd = INVALID_VALUE;
-pipefd_close:
-    close(pipefd[0]);
-    close(pipefd[1]);
-    pipefd[0] = INVALID_VALUE;
-    pipefd[1] = INVALID_VALUE;
 }
 
 VibratorOL::~VibratorOL() {
-    if (epollfd != INVALID_VALUE)
-        close(epollfd);
-    if (pipefd[0] != INVALID_VALUE)
-        close(pipefd[0]);
-    if (pipefd[1] != INVALID_VALUE)
-        close(pipefd[1]);
+    cancelComposition();
 }
 
 ndk::ScopedAStatus VibratorOL::getCapabilities(int32_t* _aidl_return) {
@@ -651,31 +590,27 @@ ndk::ScopedAStatus VibratorOL::getCapabilities(int32_t* _aidl_return) {
     if (ff.mSupportExternalControl)
         *_aidl_return |= IVibrator::CAP_EXTERNAL_CONTROL;
 
-    *_aidl_return |= IVibrator::CAP_COMPOSE_PWLE_EFFECTS;
+    /*
+     * composePwle() is advertised only when the FF device is actually there:
+     * it is implemented entirely on top of FF_CUSTOM FIFO playback, and
+     * composePwle() itself rejects the request with EX_UNSUPPORTED_OPERATION
+     * when the device is missing. Advertising it unconditionally made the
+     * framework choose PWLE for effects this HAL could then not play.
+     */
+    if (ff.isPresent())
+        *_aidl_return |= IVibrator::CAP_COMPOSE_PWLE_EFFECTS;
 
     ALOGD("QTI Vibrator reporting capabilities: %d", *_aidl_return);
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus VibratorOL::off() {
-    int ret;
-    int composeEven = STOP_COMPOSE;
-
     ALOGD("QTI Vibrator off");
-    if (ledVib.mDetected)
-        ret = ledVib.off();
-    else
-        ret = ff.off();
-    if (ret != 0)
-        return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
+    cancelComposition();
 
-    if (inComposition) {
-        ret = write(pipefd[1], &composeEven, sizeof(composeEven));
-        if (ret < 0) {
-            ALOGE("Failed to send STOP_COMPOSE event");
-            return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
-        }
-    }
+    const int ret = ledVib.mDetected ? ledVib.off() : ff.stop();
+    if (ret != 0)
+        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
 
     return ndk::ScopedAStatus::ok();
 }
@@ -684,6 +619,7 @@ ndk::ScopedAStatus VibratorOL::on(int32_t timeoutMs,
                                 const std::shared_ptr<IVibratorCallback>& callback) {
     int ret;
 
+    cancelComposition();
     ALOGD("Vibrator on for timeoutMs: %d", timeoutMs);
     if (ledVib.mDetected)
         ret = ledVib.on(timeoutMs);
@@ -810,6 +746,7 @@ ndk::ScopedAStatus VibratorOL::perform(Effect effect, EffectStrength es, const s
             return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
     }
 
+    cancelComposition();
     ret = ff.playEffect(effectId, es, &playLengthMs);
     if (ret != 0)
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
@@ -912,6 +849,7 @@ ndk::ScopedAStatus VibratorOL::getSupportedPrimitives(std::vector<CompositePrimi
     return ndk::ScopedAStatus::ok();
 }
 
+#ifndef USE_EFFECT_STREAM
 static int getPrimitiveDurationFromSysfs(uint32_t primitive_id, int32_t* durationMs) {
     int count = 0;
     int fd = 0;
@@ -972,184 +910,168 @@ close_fd:
 
     return ret;
 }
+#endif  /* !USE_EFFECT_STREAM */
 
 ndk::ScopedAStatus VibratorOL::getPrimitiveDuration(CompositePrimitive primitive,
                                                   int32_t* durationMs) {
     uint32_t primitive_id = static_cast<uint32_t>(primitive);
-    int ret = 0;
 
-#ifdef USE_EFFECT_STREAM
-    primitive_id |= PRIMITIVE_ID_MASK ;
-    const struct effect_stream *stream;
-    stream = get_effect_stream(primitive_id);
-    if (stream != NULL && stream->play_rate_hz != 0)
-        *durationMs = ((stream->length * 1000) / stream->play_rate_hz) + 1;
+    if (durationMs == nullptr)
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
 
-    ALOGD("primitive-%d duration is %dms", primitive, *durationMs);
-    return ndk::ScopedAStatus::ok();
-#endif
+    /*
+     * Same resolution as playback (compose -> get_primitive_stream),
+     * so the duration the framework plans a composition with is derived from
+     * the exact samples that will be played. Under the old code this function
+     * and playback used two different paths, and a primitive whose waveform
+     * was missing left *durationMs untouched -- an uninitialised read.
+     */
+    *durationMs = 0;
 
-    /* For QMAA compliance */
-    if (!ff.isPresent()) {
-        *durationMs = 0; /* fake a constant duration for all primitives */
+    if (primitive == CompositePrimitive::NOOP) {
+        /* No waveform: a NOOP contributes nothing but its delayMs. */
+        ALOGD("primitive-%d duration is 0ms", primitive);
         return ndk::ScopedAStatus::ok();
     }
 
-    ret = getPrimitiveDurationFromSysfs(primitive_id, durationMs);
+#ifdef USE_EFFECT_STREAM
+    uint32_t waveform_id = UINT32_MAX;
+    const struct effect_stream *stream =
+            get_primitive_stream(primitive_id, &waveform_id);
+
+    if (stream != nullptr && stream->play_rate_hz != 0 && stream->length > 0) {
+        *durationMs = (stream->length * 1000L + stream->play_rate_hz - 1) /
+                stream->play_rate_hz;
+        ALOGD("primitive-%d duration is %dms (waveform %u, %u samples @ %u Hz)",
+              primitive, *durationMs, waveform_id, stream->length,
+              stream->play_rate_hz);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ALOGE("primitive-%d has no waveform", primitive);
+    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+#else
+    /* For QMAA compliance */
+    if (!ff.isPresent()) {
+        *durationMs = 0;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    int ret = getPrimitiveDurationFromSysfs(primitive_id, durationMs);
     if (ret < 0)
         return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 
     ALOGD("primitive-%d duration is %dms", primitive, *durationMs);
-
     return ndk::ScopedAStatus::ok();
+#endif
 }
 
-void VibratorOL::composePlayThread(VibratorOL *vibrator,
-                            const std::vector<CompositeEffect>& composite,
-                            const std::shared_ptr<IVibratorCallback>& callback){
-    struct epoll_event events;
-    long playLengthMs = 0;
-    int nfd = 0;
-    int status = 0;
-    int ret = 0;
+void VibratorOL::cancelComposition() {
+    if (!composeThread.joinable())
+        return;
 
-    ALOGD("start a new thread for composeEffect");
-    for (auto& e : composite) {
-        if (e.delayMs) {
-            nfd = epoll_wait(vibrator->epollfd, &events, 1, e.delayMs);
-            if ((nfd == -1) && (errno != EINTR)) {
-                ALOGE("Failed to wait delayMs, error=%d", errno);
-                break;
-            }
+    {
+        std::lock_guard lock(composeMutex);
+        compositionCancelled = true;
+    }
+    composeCondition.notify_one();
+    composeThread.join();
+}
 
-            if (nfd > 0) {
-                /* It's supposed that STOP_COMPOSE command is received so quit the composition */
-                ret = read(vibrator->pipefd[0], &status, sizeof(int));
-                if (ret < 0) {
-                    ALOGE("Failed to read stop status from pipe(delayMs), status = %d", status);
-                    break;
-                }
-                if (status == STOP_COMPOSE)
-                    break;
-            }
-        }
+#ifdef USE_EFFECT_STREAM
+namespace {
 
-        if (e.primitive == CompositePrimitive::NOOP)
-            continue;
+struct ComposeSlot {
+    const effect_stream* stream;
+    size_t offset;
+    float gain;
+};
 
-        vibrator->ff.playPrimitive((static_cast<int>(e.primitive)), e.scale, &playLengthMs);
-        nfd = epoll_wait(vibrator->epollfd, &events, 1, playLengthMs);
-        if (nfd == -1 && (errno != EINTR)) {
-            ALOGE("Failed to wait sleep playLengthMs, error=%d", errno);
-            break;
-        }
-
-        if (nfd > 0) {
-            /* It's supposed that STOP_COMPOSE command is received so quit the composition */
-            ret = read(vibrator->pipefd[0], &status, sizeof(int));
-            if (ret < 0) {
-                ALOGE("Failed to read stop status from pipe(playLengthMs), status = %d", status);
-                break;
-            }
-            if (status == STOP_COMPOSE) {
-
-                /*
-                 * There is a corner case that the off() command could be executed in
-                 * main thread before the primitive play is triggered in the child thread,
-                 * such as, when playing a very short primitive effect while the system is
-                 * pretty busy (one example is enabling all kernel console log after executed
-                 * "echo Y > /sys/module/printk/parameters/ignore_loglevel"), the child thread
-                 * may not be able to schedule out for running before the main thread times out
-                 * on the primitive duration and sent the off() command, there won't be any
-                 * off() command coming again to stop the primitive effect after it's triggered.
-                 *
-                 * However, the primitive could be played out and stopped automatically but the
-                 * haptics driver does expect an explicit off() command to restore HW/SW logic
-                 * after that, so call it here. It would result a redundant off() command in
-                 * normal case but it won't do any harm because it would be ignored and not sent
-                 * to haptics driver because of an invalid mCurrAppId. It would also result in the
-                 * primitive effect to stop immediately right after it's triggered in such
-                 * corner case. But considering the main thread has stopped it before off() is
-                 * called here, take this as a limitation and it is expected not playing the
-                 * vibration out.
-                 */
-
-                vibrator->ff.off();
-                break;
-            }
+std::vector<int8_t> buildComposeSamples(const std::vector<ComposeSlot>& slots,
+                                        size_t sampleCount) {
+    std::vector<int8_t> samples(sampleCount, 0);
+    for (const auto& slot : slots) {
+        for (size_t i = 0; i < slot.stream->length; ++i) {
+            samples[slot.offset + i] =
+                    static_cast<int8_t>(std::lround(slot.stream->data[i] * slot.gain));
         }
     }
-
-    ALOGD("Notifying composite complete, playlength= %ld", playLengthMs);
-    if (callback)
-        callback->onComplete();
-
-    vibrator->inComposition = false;
+    return samples;
 }
+
+}  // namespace
+#endif
 
 ndk::ScopedAStatus VibratorOL::compose(const std::vector<CompositeEffect>& composite,
                                      const std::shared_ptr<IVibratorCallback>& callback) {
-    int status, nfd = 0, durationMs = 0, timeoutMs = 0;
-    struct epoll_event events;
-
-    if (composite.size() > ComposeSizeMax) {
+#ifdef USE_EFFECT_STREAM
+    if (composite.empty() || composite.size() > ComposeSizeMax)
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
-    }
+    if (ledVib.mDetected || !ff.mSupportEffects)
+        return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
 
-    std::vector<CompositePrimitive> supported;
-    getSupportedPrimitives(&supported);
-
-    for (auto& e : composite) {
-        if (e.delayMs > ComposeDelayMaxMs) {
+    size_t sampleCount = 0;
+    std::vector<ComposeSlot> slots;
+    slots.reserve(composite.size());
+    for (const auto& effect : composite) {
+        if (effect.delayMs < 0 || effect.delayMs > ComposeDelayMaxMs ||
+                !(effect.scale >= 0.0f && effect.scale <= 1.0f)) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
         }
-        if (e.scale < 0.0f || e.scale > 1.0f) {
-            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
-        }
-        if (std::find(supported.begin(), supported.end(), e.primitive) == supported.end()) {
+
+        sampleCount += effect.delayMs * kPrimitiveSampleRateHz / 1000;
+        if (effect.primitive == CompositePrimitive::NOOP)
+            continue;
+
+        const auto primitive_id = static_cast<uint32_t>(effect.primitive);
+        const auto* stream = get_primitive_stream(primitive_id, nullptr);
+        if (stream == nullptr || stream->play_rate_hz != kPrimitiveSampleRateHz)
             return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
-        }
-
-        getPrimitiveDuration(e.primitive, &durationMs);
-        timeoutMs += durationMs + e.delayMs;
+        const float gain = get_primitive_gain(primitive_id, *stream, effect.scale);
+        slots.push_back({stream, sampleCount, gain});
+        sampleCount += stream->length;
     }
 
-    /*
-     * wait for 2 times of the play length timeout to make sure last play has been
-     * terminated successfully.
-     */
-    timeoutMs = (timeoutMs + 10) * 2;
-    /* Stop previous composition if it has not yet been completed */
-    if (inComposition) {
-        ALOGD("Last composePlayThread has not done yet, stop it manually");
-        off();
-
-        while (inComposition && timeoutMs--)
-            usleep(1000);
-
-        if (timeoutMs == 0) {
-            ALOGE("wait for last composePlayThread done timeout");
+    cancelComposition();
+    long playLengthMs = sampleCount * 1000L / kPrimitiveSampleRateHz;
+    if (!slots.empty()) {
+        // Copy the original PCM at its native rate, with only requested delays.
+        // The driver refills its hardware FIFO for effects longer than one load.
+        const auto samples = buildComposeSamples(slots, sampleCount);
+        if (ff.playFifo(samples.data(), samples.size(), kPrimitiveSampleRateHz,
+                        &playLengthMs) != 0) {
             return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
         }
-    }
-
-    /* Read the pipe again to remove any stale data before triggering a new play */
-    nfd = epoll_wait(epollfd, &events, 1, 0);
-    if (nfd == -1 && (errno != EINTR)) {
-        ALOGE("Failed to wait sleep playLengthMs, error=%d", errno);
+    } else if (ff.stop() != 0) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
     }
-    if (nfd > 0) {
-        ALOGD("A stale event is cached in the pipe, remove it");
-        read(pipefd[0], &status, sizeof(int));
+
+    ALOGD("compose: %zu primitives, %zu samples @ %u Hz, %ld ms",
+          slots.size(), sampleCount, kPrimitiveSampleRateHz, playLengthMs);
+    const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(playLengthMs);
+
+    {
+        std::lock_guard lock(composeMutex);
+        compositionCancelled = false;
     }
-
-    inComposition = true;
-    composeThread = std::thread(composePlayThread, this, composite, callback);
-    composeThread.detach();
-
-    ALOGD("trigger composition successfully");
+    composeThread = std::thread([this, deadline, callback, hasPlayback = !slots.empty()] {
+        {
+            std::unique_lock lock(composeMutex);
+            const bool cancelled = composeCondition.wait_until(lock, deadline,
+                    [this] { return compositionCancelled; });
+            if (!cancelled && hasPlayback)
+                ff.stop();
+        }
+        if (callback)
+            callback->onComplete();
+    });
     return ndk::ScopedAStatus::ok();
+#else
+    (void)composite;
+    (void)callback;
+    return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+#endif
 }
 
 ndk::ScopedAStatus VibratorOL::getSupportedAlwaysOnEffects(std::vector<Effect>* _aidl_return __unused) {
@@ -1197,12 +1119,12 @@ ndk::ScopedAStatus VibratorOL::getBandwidthAmplitudeMap(std::vector<float> *_aid
 }
 
 ndk::ScopedAStatus VibratorOL::getPwlePrimitiveDurationMax(int32_t *durationMs) {
-    *durationMs = 16383;
+    *durationMs = kPwlePrimitiveDurationMaxMs;
     return ndk::ScopedAStatus::ok();
 }
 
 ndk::ScopedAStatus VibratorOL::getPwleCompositionSizeMax(int32_t *maxSize) {
-    *maxSize = 127;
+    *maxSize = kPwleCompositionSizeMax;
     return ndk::ScopedAStatus::ok();
 }
 
@@ -1213,76 +1135,139 @@ ndk::ScopedAStatus VibratorOL::getSupportedBraking(std::vector<Braking> *support
 
 ndk::ScopedAStatus VibratorOL::composePwle(const std::vector<PrimitivePwle> &composite,
                            const std::shared_ptr<IVibratorCallback> &callback) {
-    static constexpr int PWLE_PLAY_RATE_HZ = 8000;
-    static constexpr size_t PWLE_MAX_SAMPLES = 16383 * PWLE_PLAY_RATE_HZ / 1000;
-
-    if (composite.empty())
+    if (composite.empty() || composite.size() > kPwleCompositionSizeMax)
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
 
     if (!ff.isPresent())
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_UNSUPPORTED_OPERATION));
 
-    // Calculate total duration and validate
-    int totalDurationMs = 0;
-    for (auto& segment : composite) {
+    /*
+     * The FIFO is a realtime sample stream: one sample per FIFO clock, no
+     * carrier generated by the chip (haptics_init_custom_effect() sets
+     * auto_res_disable on the FIFO sink, so there is no resonance-driven
+     * synthetic carrier to lean on). What the buffer contains IS the drive
+     * signal, so it has to be a continuous carrier with the amplitude envelope
+     * from the request multiplied onto it.
+     *
+     * Two consequences that shape the code below:
+     *  - amplitude 0 is the only thing that means silence; a non-zero start or
+     *    end amplitude is honoured and is not remapped to "minimum feelable";
+     *  - the carrier phase is carried across segment boundaries, so a segment
+     *    that starts where the previous one ended cannot produce a step.
+     *
+     * The carrier frequency is NOT taken from the request yet: the requested
+     * start/end frequency needs a frequency response measurement before a
+     * mapping from requested Hz to drive amplitude can be justified, and
+     * writing one in without that measurement would be a guess. Every segment
+     * is generated at f0 until then.
+     */
+    int64_t totalDurationMs = 0;
+    for (const auto &segment : composite) {
         if (segment.getTag() == PrimitivePwle::active) {
-            auto& active = segment.get<PrimitivePwle::active>();
-            if (active.duration <= 0)
+            const auto &active = segment.get<PrimitivePwle::active>();
+            if (active.duration <= 0 || active.duration > kPwlePrimitiveDurationMaxMs) {
+                ALOGE("composePwle: active segment with duration %d", active.duration);
                 return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+            }
             totalDurationMs += active.duration;
         } else if (segment.getTag() == PrimitivePwle::braking) {
-            auto& braking = segment.get<PrimitivePwle::braking>();
-            if (braking.duration > 0)
-                totalDurationMs += braking.duration;
+            const auto &braking = segment.get<PrimitivePwle::braking>();
+            if (braking.duration < 0 || braking.duration > kPwlePrimitiveDurationMaxMs) {
+                ALOGE("composePwle: braking segment with duration %d", braking.duration);
+                return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+            }
+            totalDurationMs += braking.duration;
         }
     }
 
-    size_t totalSamples = (size_t)totalDurationMs * PWLE_PLAY_RATE_HZ / 1000;
-    if (totalSamples == 0 || totalSamples > PWLE_MAX_SAMPLES)
+    if (totalDurationMs <= 0)
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
 
-    // Generate amplitude envelope samples
-    auto* samples = new(std::nothrow) uint8_t[totalSamples];
-    if (!samples)
-        return ndk::ScopedAStatus::fromExceptionCode(EX_SERVICE_SPECIFIC);
-
-    size_t offset = 0;
-    for (auto& segment : composite) {
-        if (segment.getTag() == PrimitivePwle::active) {
-            auto& active = segment.get<PrimitivePwle::active>();
-            size_t numSamples = (size_t)active.duration * PWLE_PLAY_RATE_HZ / 1000;
-            float startAmp = active.startAmplitude;
-            float endAmp = active.endAmplitude;
-            for (size_t i = 0; i < numSamples && offset < totalSamples; i++, offset++) {
-                float t = (numSamples > 1) ? (float)i / (numSamples - 1) : 1.0f;
-                float amp = startAmp + t * (endAmp - startAmp);
-                amp = std::clamp(amp, 0.0f, 1.0f);
-                samples[offset] = (uint8_t)(amp * 255.0f);
-            }
-        } else if (segment.getTag() == PrimitivePwle::braking) {
-            auto& braking = segment.get<PrimitivePwle::braking>();
-            size_t numSamples = (size_t)braking.duration * PWLE_PLAY_RATE_HZ / 1000;
-            for (size_t i = 0; i < numSamples && offset < totalSamples; i++, offset++)
-                samples[offset] = 0;
-        }
+    const size_t totalSamples = (size_t)(totalDurationMs * kPwleSampleRateHz / 1000);
+    if (totalSamples == 0 || totalSamples > kPwleMaxSamples) {
+        ALOGE("composePwle: %zu samples exceeds the safe FIFO duration limit (%zu)", totalSamples,
+              kPwleMaxSamples);
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
 
-    totalSamples = offset;
+    std::vector<int8_t> samples(totalSamples, 0);
+    const double dphi = 2.0 * M_PI * kPwleCarrierHz / (double)kPwleSampleRateHz;
+    double phase = 0.0;
+    size_t offset = 0;
+
+    for (const auto &segment : composite) {
+        if (segment.getTag() != PrimitivePwle::active) {
+            /* Braking segment: zero drive, and the carrier keeps its phase. */
+            const auto &braking = segment.get<PrimitivePwle::braking>();
+            const size_t n = (size_t)braking.duration * kPwleSampleRateHz / 1000;
+            offset = std::min(offset + n, totalSamples);
+            phase += dphi * (double)n;
+            phase = fmod(phase, 2.0 * M_PI);
+            continue;
+        }
+
+        const auto &active = segment.get<PrimitivePwle::active>();
+        const size_t n = std::min((size_t)active.duration * kPwleSampleRateHz / 1000,
+                                  totalSamples - offset);
+        if (!std::isfinite(active.startAmplitude) || !std::isfinite(active.endAmplitude) ||
+                active.startAmplitude < 0.0f || active.startAmplitude > 1.0f ||
+                active.endAmplitude < 0.0f || active.endAmplitude > 1.0f) {
+            ALOGE("composePwle: amplitude outside [0, 1]");
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        }
+        const double startAmp = active.startAmplitude;
+        const double endAmp = active.endAmplitude;
+        const double startFreq = active.startFrequency;
+        const double endFreq = active.endFrequency;
+
+        if (startFreq > 0.0f && endFreq > 0.0f &&
+            (std::fabs(startFreq - endFreq) > 0.5 ||
+             std::fabs(startFreq - (float)kPwleCarrierHz) > 0.5)) {
+            ALOGI("composePwle: frequency sweep %.1f -> %.1f Hz is not synthesised, "
+                  "every segment is played at f0 %.1f Hz",
+                  startFreq, endFreq, kPwleCarrierHz);
+        }
+
+        for (size_t i = 0; i < n; i++) {
+            const double t = (n > 1) ? (double)i / (double)(n - 1) : 1.0;
+            const double amp = startAmp + t * (endAmp - startAmp);
+            samples[offset + i] = (int8_t)lround(sin(phase) * amp * 127.0);
+            phase += dphi;
+            if (phase >= 2.0 * M_PI)
+                phase -= 2.0 * M_PI;
+        }
+
+        offset += n;
+    }
 
     long playLengthMs = 0;
-    int ret = ff.playPwle(samples, totalSamples, PWLE_PLAY_RATE_HZ, &playLengthMs);
-
-    delete[] samples;
-
-    if (ret < 0)
+    cancelComposition();
+    int ret = ff.playFifo(samples.data(), samples.size(), kPwleSampleRateHz, &playLengthMs);
+    if (ret < 0) {
+        ALOGE("composePwle: play failed, ret=%d", ret);
         return ndk::ScopedAStatus(AStatus_fromExceptionCode(EX_SERVICE_SPECIFIC));
-
-    if (callback) {
-        std::thread([=] {
-            usleep(playLengthMs * 1000);
-            callback->onComplete();
-        }).detach();
     }
+
+    ALOGD("composePwle: %zu samples, %ld ms, %zu segments", samples.size(),
+          playLengthMs, composite.size());
+
+    const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(playLengthMs);
+    {
+        std::lock_guard lock(composeMutex);
+        compositionCancelled = false;
+    }
+    composeThread = std::thread([this, deadline, callback] {
+        {
+            std::unique_lock lock(composeMutex);
+            const bool cancelled = composeCondition.wait_until(lock, deadline,
+                    [this] { return compositionCancelled; });
+            if (!cancelled && ff.stop() != 0)
+                ALOGE("composePwle: failed to stop completed playback");
+        }
+        if (callback && !callback->onComplete().isOk())
+            ALOGE("composePwle: failed to call onComplete");
+    });
 
     return ndk::ScopedAStatus::ok();
 }

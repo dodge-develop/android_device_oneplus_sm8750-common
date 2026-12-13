@@ -14,6 +14,7 @@
 class VibrationEffectLoader {
   public:
     static VibrationEffectLoader &getInstance();
+    static const effect_stream* getFactoryPrimitiveStream(uint32_t primitive_id);
 
     effect_stream* getEffectStream(uint32_t effect_id);
   private:

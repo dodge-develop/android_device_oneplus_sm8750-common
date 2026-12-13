@@ -268,6 +268,8 @@ public:
 
     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle>& composite,
                     const std::shared_ptr<IVibratorCallback>& callback) {
+        std::lock_guard lock(VibratorSelectionLock);
+        mSelectedVibrator = &mVibratorOL;
         return mVibratorOL.composePwle(composite, callback);
     }
 };

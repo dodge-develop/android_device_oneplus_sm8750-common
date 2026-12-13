@@ -29,7 +29,7 @@
 
 #ifndef QTI_VIBRATOR_EFFECT_STREAM_H
 #define QTI_VIBRATOR_EFFECT_STREAM_H
-#include <sys/types.h>
+#include <stdint.h>
 
 struct effect_stream {
     uint32_t   	    effect_id;
@@ -39,5 +39,15 @@ struct effect_stream {
 };
 
 const struct effect_stream *get_effect_stream(uint32_t effect_id);
+
+inline constexpr uint32_t kPrimitiveSampleRateHz = 24000;
+inline constexpr uint32_t kDodgeFactoryQuickFallWaveformId = 110;
+inline constexpr uint32_t kDodgeFactoryLowTickWaveformId = 305;
+
+// Resolve the playback stream for an AIDL primitive.
+const struct effect_stream *get_primitive_stream(uint32_t primitive_id, uint32_t *waveform_id);
+
+// Convert a validated AIDL scale in [0, 1] to the gain for the resolved waveform.
+float get_primitive_gain(uint32_t primitive_id, const effect_stream& stream, float scale);
 
 #endif

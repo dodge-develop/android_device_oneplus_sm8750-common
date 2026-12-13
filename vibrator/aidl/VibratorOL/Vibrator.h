@@ -34,6 +34,8 @@
 #pragma once
 
 #include <aidl/android/hardware/vibrator/BnVibrator.h>
+#include <condition_variable>
+#include <cstdint>
 #include <thread>
 #include <mutex>
 
@@ -70,12 +72,15 @@ class InputFFDevice {
 public:
     InputFFDevice();
     int playEffect(int effectId, EffectStrength es, long *playLengthMs);
-    int playPrimitive(int primitiveId, float amplitude, long *playLengthMs);
-    int playPwle(uint8_t *samples, size_t numSamples, uint32_t playRateHz, long *playLengthMs);
+    int playFifo(const int8_t* samples, size_t numSamples, uint32_t playRateHz,
+                 long* playLengthMs);
     int on(int32_t timeoutMs);
-    int off();
     int setAmplitude(uint8_t amplitude);
     bool isPresent();
+
+    // Erase the active effect and stop its playback.
+    int stop();
+
     bool mSupportGain;
     bool mSupportEffects;
     bool mSupportExternalControl;
@@ -83,6 +88,7 @@ public:
 
 private:
     int play(int effectId, uint32_t timeoutMs, long *playLengthMs);
+
     int mVibraFd;
     int16_t mCurrAppId;
     int16_t mCurrMagnitude;
@@ -140,13 +146,13 @@ public:
     ndk::ScopedAStatus composePwle(const std::vector<PrimitivePwle> &composite,
                                const std::shared_ptr<IVibratorCallback> &callback) override;
 private:
-    static void composePlayThread(VibratorOL *vibrator,
-                        const std::vector<CompositeEffect>& composite,
-                        const std::shared_ptr<IVibratorCallback>& callback);
+    // Playback entry points are serialized by VibratorPrivate::VibratorSelectionLock.
+    void cancelComposition();
+
     std::thread composeThread;
-    int epollfd;
-    int pipefd[2];
-    std::atomic<bool> inComposition;
+    std::mutex composeMutex;
+    std::condition_variable composeCondition;
+    bool compositionCancelled = false;
 };
 
 }  // namespace vibrator
