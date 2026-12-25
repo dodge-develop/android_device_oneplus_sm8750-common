@@ -66,6 +66,14 @@ TARGET_VENDOR_PROP += $(COMMON_PATH)/properties/vendor.prop
 # Filesystem
 TARGET_FS_CONFIG_GEN := $(COMMON_PATH)/config.fs
 
+# Graphics
+# Vendor blobs allocate GraphicBuffer at the older size
+TARGET_USES_LEGACY_VENDOR_GRAPHICBUFFER := true
+SOONG_CONFIG_NAMESPACES += libui
+SOONG_CONFIG_libui += legacy_vendor_graphicbuffer
+SOONG_CONFIG_libui_legacy_vendor_graphicbuffer := $(TARGET_USES_LEGACY_VENDOR_GRAPHICBUFFER)
+SOONG_CONFIG_TYPE_libui_legacy_vendor_graphicbuffer := bool
+
 # Init Boot
 BOARD_INIT_BOOT_HEADER_VERSION := 4
 BOARD_MKBOOTIMG_INIT_ARGS += --header_version $(BOARD_INIT_BOOT_HEADER_VERSION)
